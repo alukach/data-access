@@ -42,9 +42,9 @@ is no tracing backend (no Tempo).** What already exists:
 | **Synthetic checks** | external black-box probe | validates the public STAC endpoint |
 | **SLO + alerts** | PrometheusRules + Alertmanager + Keep | STAC SLO **99% of requests < 500ms**; multi-window burn-rate records (e.g. `stac_get_latency_500ms_burn_rate_1h`, critical at `> 14.4`); GET/POST request records are the alert basis, with gateway/DB as diagnosis |
 
-> **Important correction:** EOEPCA's ingress is **APISIX, not nginx-ingress.** The `eoapi-k8s`
-> chart's autoscaling/dashboard use `nginx_ingress_controller_*` metrics, which **do not exist**
-> on EOEPCA. Any eoAPI-shipped dashboard must therefore use APISIX (or native app) metrics.
+> **Note on ingress:** EOEPCA fronts eoAPI with **APISIX**, not nginx-ingress. The `eoapi-k8s`
+> chart's autoscaling/dashboard rely on `nginx_ingress_controller_*` metrics, which are **not
+> present** on EOEPCA, so any eoAPI-shipped dashboard uses APISIX (or native app) metrics.
 
 ### The gap the Operations BB names
 - `/metrics` returns **404** on `eoapi-stac` and `eoapi-stac-auth-proxy`.
