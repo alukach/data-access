@@ -1,9 +1,10 @@
 # eoAPI Monitoring & Logging (Operations BB integration)
 
 > **Status: Draft for discussion.** Focused first-delivery design for
-> [EOEPCA/data-access#202](https://github.com/EOEPCA/data-access/issues/202), intentionally
-> scoped to a single ~15h increment. Broader observability work (full OpenTelemetry: traces,
-> per-collection analytics) is captured as future roadmap in the *Out of scope* section below.
+> [EOEPCA/data-access#202](https://github.com/EOEPCA/data-access/issues/202), aligned with the
+> [Operations BB documentation](https://eoepca.readthedocs.io/projects/operations/en/latest/)
+> (in particular its *STAC Scenario*, *ServiceMonitors*, and *Alerting and SLOs* pages).
+> Scoped to a single increment (~15h). Tracing and per-collection analytics are future roadmap.
 
 ## Goal & acceptance criterion
 
@@ -12,142 +13,133 @@ data-access#202 asks for one thing:
 > *"Clarified dependencies and expectations of the Operations BB towards monitoring and logging
 > capabilities of eoAPI."*
 
-and notes that *"eoAPI already collects metrics and offers observability tools such as Grafana.
-The goal of this ticket is to support that these metrics become part of the Operations Building
-Block."*
+The Operations BB's **STAC Scenario** already states the concrete expectation, so the
+"clarification" is really *"adopt what the Operations BB already specifies and close the gap it
+names."* This delivery therefore produces:
 
-So this delivery is fundamentally **clarification + reuse of what already exists**, not a new
-instrumentation stack. Concretely it produces:
+1. A written **contract** — what eoAPI exposes vs. what the Operations BB provides.
+2. The **first concrete step** of the BB's stated desired end state: native, bounded application
+   metrics from `eoapi-stac` and `eoapi-stac-auth-proxy`, a `ServiceMonitor`, and dashboard/alert
+   panels built on them.
 
-1. A written **contract** describing what eoAPI exposes and what a consuming platform provides.
-2. A thin **demonstration** that makes that contract real: eoAPI service health visible in a
-   Grafana that already exists, driven by metrics that already exist, plus a few alert rules.
+**Delivered in eoAPI itself** — the apps (`stac-fastapi-pgstac`, `stac-auth-proxy`) and the
+`eoapi-k8s` chart we maintain — as a **generic, opt-in capability**. **EOEPCA is then reached
+with a few Helm-values changes.** Doing it upstream (not as an EOEPCA-only overlay) keeps it
+reusable and low-maintenance for every eoAPI deployment.
 
-**The work is delivered in eoAPI itself — the `eoapi-k8s` chart we maintain — as a generic,
-opt-in capability** that works with any Prometheus-Operator + Grafana platform. **EOEPCA is
-then reached with a few configuration (Helm values) changes**, not bespoke code. Doing it in the
-chart (rather than as an EOEPCA-only overlay) keeps it reusable and low-maintenance for every
-eoAPI deployment, EOEPCA included.
+## How the Operations BB monitors eoAPI today
 
-## What already exists (and is therefore reused, not rebuilt)
+From the Operations BB docs, the request path is
+`client → APISIX route → eoapi-stac-auth-proxy → eoapi-stac → pgSTAC`, and the monitoring stack
+is **Prometheus + Grafana + Alertmanager + Loki + Grafana Alloy + Keep** (alert triage). **There
+is no tracing backend (no Tempo).** What already exists:
 
-The split below is the heart of the contract: a few things ship with **eoAPI** (the `eoapi-k8s`
-chart, generic), and the rest is provided by the **consuming platform** (here, EOEPCA's
-Operations BB — but any Prometheus-Operator + Grafana stack works).
-
-| Capability | Provided by | Already present |
+| Signal | Source today | Notes |
 |---|---|---|
-| **Grafana dashboard + delivery mechanism** | **eoAPI** (`eoapi-k8s`) | Chart ships `eoAPI-Dashboard.json` and an `observability` values block + ConfigMap mechanism (label `eoapi_dashboard`) — `charts/eoapi/templates/monitoring/observability.yaml` |
-| **Request metrics consumption** | **eoAPI** (`eoapi-k8s`) | Chart already consumes per-service request-rate metrics for autoscaling (HPA), so the query shapes are known |
-| **Request metrics source** | **Platform** | Per-service / per-route request counts (by status) + request-duration histograms from the ingress controller |
-| **Metrics backend** | **Platform** | Prometheus-Operator (e.g. kube-prometheus-stack: Prometheus + Grafana + Alertmanager); `ServiceMonitor`/`PodMonitor` is the scrape path. *(EOEPCA: 30d / 50Gi, `scrapeConfig` disabled.)* |
-| **Logs** | **Platform** | Log shipper auto-collects pod stdout → Loki. *(EOEPCA: Alloy DaemonSet; Grafana Loki datasource `uid: loki`.)* |
-| **Grafana access** | **Platform** | Auth/RBAC. *(EOEPCA: SSO/OIDC with roles.)* |
+| **Gateway metrics** | **APISIX** `/apisix/prometheus/metrics`, scraped by a `ServiceMonitor` in `ingress-apisix` | `apisix_http_status` (by code/route/method) and `apisix_http_latency` (`type=request\|upstream\|apisix`) — bounded labels; three latency views |
+| **DB metrics** | postgres-exporter | e.g. `avg(ccp_pg_stat_statements_total_mean_exec_time_ms{dbname="eoapi",role="eoapi"})` |
+| **Logs** | **Alloy → Loki** | auto-collects pod stdout for the `data-access` workloads |
+| **Synthetic checks** | external black-box probe | validates the public STAC endpoint |
+| **SLO + alerts** | PrometheusRules + Alertmanager + Keep | STAC SLO **99% of requests < 500ms**; multi-window burn-rate records (e.g. `stac_get_latency_500ms_burn_rate_1h`, critical at `> 14.4`); GET/POST request records are the alert basis, with gateway/DB as diagnosis |
 
-The gap is small: the bundled eoAPI dashboard is resource/autoscaling-oriented (CPU/mem/pods +
-request rate). It lacks operator-facing **error-rate** and **latency-percentile per service**
-views, and eoAPI ships no alert rules. **That gap — dashboard panels + alert rules, in the
-chart — is what this delivery fills**, generically. (No new scrape target is needed: it reads
-ingress metrics the platform already collects.)
+> **Important correction:** EOEPCA's ingress is **APISIX, not nginx-ingress.** The `eoapi-k8s`
+> chart's autoscaling/dashboard use `nginx_ingress_controller_*` metrics, which **do not exist**
+> on EOEPCA. Any eoAPI-shipped dashboard must therefore use APISIX (or native app) metrics.
+
+### The gap the Operations BB names
+- `/metrics` returns **404** on `eoapi-stac` and `eoapi-stac-auth-proxy`.
+- There are **no `ServiceMonitor` objects in the `data-access` namespace**.
+- Alerts/SLOs rely on **indirect gateway signals**; the BB explicitly wants *"semantic,
+  low-cardinality metrics from the application itself, then scrape them with a `ServiceMonitor`"*
+  to measure request rate, errors and latency **directly from the service**.
+
+So the gateway/DB/log/SLO machinery already exists — **the missing piece is native application
+metrics**. That is what this delivery contributes.
 
 ## The contract — what eoAPI provides vs. what the platform provides
 
-This is the acceptance artifact. It is written for **eoAPI in general**; the Operations BB is the
-first consumer.
+This is the acceptance artifact. Written for **eoAPI in general**; the Operations BB is the first
+consumer.
 
-**What eoAPI provides (in the `eoapi-k8s` chart)**
-- A **Grafana dashboard** ("eoAPI operations": request rate, error rate by status, latency
-  p50/p95/p99 per service) shipped as a ConfigMap, with a **templated datasource** so it imports
-  into any Grafana.
-- A small set of opt-in **PrometheusRules** (availability / error-rate / latency), so any
-  Prometheus-Operator platform alerts on eoAPI without bespoke wiring. *(An opt-in
-  `ServiceMonitor` is added later, once eoAPI exposes its own `/metrics` — see U1/U3 in
-  Upstream improvements; the first delivery needs none, because it reads ingress metrics the
-  platform already scrapes.)*
-- **Metrics** in Prometheus format (today: request rate / errors / latency at the ingress, per
-  service and route-prefix; app-level metrics are a later increment — see *Upstream improvements*).
-- **Logs** to **stdout** in a structured form, for the platform's log shipper to collect. eoAPI
-  does not push logs.
-- **Standards:** Prometheus exposition for metrics; OpenTelemetry (backend-neutral OTLP) is the
-  chosen standard for the later traces increment.
+| Capability | Provided by | Detail |
+|---|---|---|
+| **Native app metrics** | **eoAPI** | Opt-in Prometheus `/metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy`: request **counters + duration histograms** keyed by **route template, method, status class** (+ proxy **auth-decision** / cache outcomes). Bounded labels only. |
+| **`ServiceMonitor`** | **eoAPI** (`eoapi-k8s`) | Opt-in template with stable labels so any Prometheus-Operator platform discovers the endpoints. |
+| **Dashboard + delivery** | **eoAPI** (`eoapi-k8s`) | Extend the bundled dashboard (ConfigMap mechanism, label `eoapi_dashboard`) with native rate/error/latency panels. |
+| **Structured logs** | **eoAPI** | Logs to **stdout** for the platform's shipper; eoAPI does not push logs. |
+| **Gateway metrics** | **Platform** | APISIX `apisix_http_*` (already scraped). |
+| **DB metrics** | **Platform** | postgres-exporter. |
+| **Metrics backend + alerting** | **Platform** | Prometheus-Operator, Grafana (dashboard sidecar), Alertmanager, **Keep**; owns **SLOs, burn-rate rules, retention, access, alert routing**. |
+| **Log pipeline** | **Platform** | Alloy → Loki. |
 
-**What the consuming platform provides (e.g. EOEPCA's Operations BB)**
-- A **Prometheus-Operator** stack (scrapes targets via `ServiceMonitor`/`PodMonitor`; today it
-  already scrapes the ingress controller's metrics), plus **Grafana** (with a dashboard sidecar)
-  and **Alertmanager**.
-- A **log pipeline** (shipper → Loki) that collects pod stdout.
-- **Retention, access control, and alert routing.**
-
-**Boundaries (explicit)**
-- eoAPI does **not** run its own Prometheus/Grafana/Loki — it integrates with the platform's.
-  The chart's bundled monitoring components stay disabled when a platform stack is present.
-- Metric label cardinality is bounded by design (no per-collection / per-tile labels in this
-  delivery) to respect platform budgets (EOEPCA: 30d / 50Gi).
+**Boundaries**
+- eoAPI does **not** run its own Prometheus/Grafana/Loki — it integrates with the platform's; the
+  chart's bundled monitoring components stay disabled where a platform stack exists.
+- **Cardinality is bounded by design** — route template / method / status class only; **no full
+  URLs, no per-collection / per-tile labels** (the BB calls out high-cardinality churn explicitly;
+  EOEPCA has been bitten before). Per-collection analytics are out of scope (see roadmap).
 
 ### EOEPCA integration = a few config changes
-Because the capability lives in the chart, bringing it to EOEPCA is **values only** in
+Because the capability lives in the apps + chart, bringing it to EOEPCA is **values only** in
 `eoepca-plus` (`argocd/eoepca/data-access/parts/values/values-eoapi.yaml`):
-1. **Enable** the chart's observability extension (dashboard ConfigMap + PrometheusRules).
-2. **Match the dashboard sidecar** label/namespace so EOEPCA's Grafana imports it
-   (`eoapi_dashboard` → confirm against the cluster's sidecar config).
-3. **Confirm the scrape target** (ingress metric source: nginx vs APISIX) and leave the chart's
-   bundled Prometheus **disabled** (the cluster stack is used instead).
+1. **Enable** native metrics (env) on `eoapi-stac` / `eoapi-stac-auth-proxy`.
+2. **Enable** the chart's `ServiceMonitor` + extended dashboard ConfigMap; match the Grafana
+   sidecar label/namespace (`eoapi_dashboard`).
+3. Leave the chart's bundled Prometheus **disabled** (the cluster stack scrapes via the new
+   ServiceMonitor). Over time, point the existing STAC burn-rate records at the **native
+   request metrics** instead of the indirect gateway signal.
 
-No image rebuilds, no application changes — ArgoCD syncs the values and the dashboard/rules
-appear in the existing Grafana/Prometheus.
+No image rebuilds beyond shipping the instrumented app version; ArgoCD syncs the values.
 
-## First delivery — scope and effort (~15h)
+## First delivery — scope and effort (~15h, the STAC slice)
 
-| # | Task | Effort |
+The STAC Scenario is the BB's worked example, so the first increment targets it end-to-end.
+
+| # | Task | Where | Effort |
+|---|---|---|---|
+| 1 | Write the **contract** (this doc) and circulate for Operations BB review | docs | 3h |
+| 2 | Add opt-in, **route-templated `/metrics`** to `eoapi-stac` (request count + duration histogram; labels: route template, method, status class) — reuse `prometheus-fastapi-instrumentator` or equivalent, off by default | `stac-fastapi-pgstac` (app) | 4h |
+| 3 | Add **proxy metrics** to `eoapi-stac-auth-proxy` (request/latency + **auth-decision** outcomes) — new middleware alongside the existing stack (e.g. next to `AddProcessTimeHeaderMiddleware`), off by default | `stac-auth-proxy` (app) | 4h |
+| 4 | Add an opt-in **`ServiceMonitor`** (stable labels) + extend the bundled dashboard with native rate/error/latency panels | `eoapi-k8s` (chart) | 3h |
+| 5 | Wire-up note + short **#202 note**; hand off for Operations BB sign-off (incl. how native records feed the existing 99%/500ms burn-rate rules) | docs | 1h |
+| | **Total** | | **15h** |
+
+**Schedule note (honest):** tasks 2–3 are upstream app changes, so the real constraint is **app
+release cadence**, not the engineering hours. If a release is slow, tasks 1, 4 and the
+clarification (the #202 AC) can land first while the `/metrics` PRs go through.
+
+## EOEPCA enablement (values only)
+A follow-on values PR to `eoepca-plus` enables metrics + ServiceMonitor + dashboard and confirms
+the scrape — no code, ArgoCD-synced. (Counted separately from the 15h app/chart work.)
+
+## Out of scope (future roadmap)
+- **Other services** — extend the same native-`/metrics` pattern to raster (titiler-pgstac),
+  vector (tipg), multidim.
+- **Tracing** (OpenTelemetry/OTLP) — also blocked by **Tempo not being deployed** on EOEPCA.
+- **Per-collection analytics** (eoAPI#193) — high cardinality; needs a bounded design and a
+  budget agreed with the Operations BB.
+
+## Upstream improvements (do-it-well, beyond the first delivery)
+
+Because we maintain eoAPI and eoapi-k8s, the lowest-maintenance home is upstream. Estimates are
+engineering hours (tests/docs included); upstream PRs also carry review/CI/release latency.
+
+| # | Item | Effort |
 |---|---|---|
-| 1 | Write this contract (the acceptance artifact) and circulate for Operations BB review | 3h |
-| 2 | Confirm on `develop` whether eoAPI is fronted by **nginx-ingress or APISIX**, that request-duration histograms are scraped, and capture exact metric names | 2h |
-| 3 | **In `eoapi-k8s` (generic):** build the **"eoAPI operations" Grafana dashboard** (request rate, error rate by status, latency p50/p95/p99 per service) from existing metrics; templated datasource; ship via the chart's existing `observability` ConfigMap mechanism | 4h |
-| 4 | **In `eoapi-k8s` (generic):** add opt-in **PrometheusRules** (availability / error-rate / latency) as chart values + template | 2h |
-| 5 | **EOEPCA integration = a few config changes** — values PR to `eoepca-plus` (`argocd/eoepca/data-access/parts/values/values-eoapi.yaml`): enable the extension, match the dashboard sidecar, confirm the scrape | 2h |
-| 6 | Finalize this doc + a short **#202 note**; hand off for Operations BB sign-off | 2h |
-| | **Total** | **15h** |
-
-No new container images, no application code changes, and no new backend services — that is what
-keeps this within 15h.
-
-## Out of scope (future roadmap, not this delivery)
-- OpenTelemetry auto-instrumentation (DB spans, internal latency).
-- Distributed **traces** and trace↔log correlation — also blocked by **Tempo not being deployed**
-  on EOEPCA today.
-- **Per-collection analytics** (the eoAPI#193 headline) — needs bounded custom code and a
-  cardinality budget agreed with the Operations BB.
-
-These are sketched in *Upstream improvements* below as costed, optional follow-ups.
-
-## Upstream improvements (do-it-well, if time allows)
-
-Because we maintain eoAPI and eoapi-k8s, the lowest-maintenance home for these is upstream — not
-a per-deployment overlay. These are **separate allocations**, not part of the 15h. Estimates are
-engineering hours (tests/docs/PR/release included); upstream PRs also carry review/CI/release
-latency beyond these hours.
-
-| # | Upstream item | Effort |
-|---|---|---|
-| U1 | **eoapi-k8s** — opt-in `observability` extension: `ServiceMonitor` template + values toggle, and the ops panels folded into the bundled dashboard | 6–9h |
-| U2 | **eoapi-k8s** — shared `OTEL_*` env passthrough scaffolding (a `telemetry` block) | 3–5h |
-| U3 | **eoAPI apps** (titiler-pgstac / stac-fastapi-pgstac / tipg) — opt-in native Prometheus `/metrics` endpoint, off by default (app-level latency/error + DB-pool metrics) | 4–6h per app (~12–18h all three) |
-| U4 | **eoAPI apps** — opt-in OpenTelemetry baked into images (env-driven, off by default); riskiest (dependency-conflict + multi-worker validation); only worthwhile once traces are wanted and Tempo exists | 5–7h per app (~15–20h all three) |
-| U5 | **eoAPI apps** — bounded, opt-in per-collection metric (#193) with cardinality guards + dashboard panel | 8–14h |
-
-**Suggested packaging:**
-- *Phase A (~10–15h)* — U1 + U3 (one app): make app-level metrics first-class in the chart and
-  one app. A natural second ~15h slot after this delivery.
-- *Phase B (~12–18h)* — U3 across the remaining apps.
-- *Phase C (~20–25h)* — U2 + U4 (traces), gated on Tempo being deployed on EOEPCA.
-- *Phase D (~8–14h)* — U5 (per-collection), gated on a cardinality budget agreed with Ops BB.
+| U1 | Extend native `/metrics` to **raster / vector / multidim** (same pattern as STAC) | 4–6h per app |
+| U2 | First-class `eoapi-k8s` **`observability`/`telemetry` values block** (toggle metrics + ServiceMonitor + dashboard + standard `OTEL_*` env passthrough) | 6–9h |
+| U3 | Opt-in **OpenTelemetry / traces** baked into images (env-driven, off by default); riskiest (dependency-conflict + uvicorn multi-worker `WEB_CONCURRENCY` validation); only once traces are wanted **and** Tempo exists | 5–7h per app |
+| U4 | Bounded, opt-in **per-collection metric** (#193) with cardinality guards + dashboard panel | 8–14h |
 
 ## Verification / acceptance
-- **AC met:** the contract above is reviewed and accepted by the Operations BB — the single #202
-  checkbox.
-- **Demonstration:** on `develop`, eoAPI service health (request rate / error rate / latency
-  percentiles per service) is visible in the **existing** Grafana via the shipped dashboard; the
-  alert rules load; logs are queryable in the **existing** Loki — with no new images and no app
-  changes.
-- **Metric-source check (task 2)** confirms nginx vs APISIX and that duration histograms are
-  scraped before the dashboard queries are finalized.
+- **AC met:** the contract is reviewed and accepted by the Operations BB — the #202 checkbox.
+- **Gap closed:** `GET /metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy` returns **200**
+  (not 404), exposing bounded, route-templated series.
+- **Scraped:** the `ServiceMonitor` is picked up by the cluster Prometheus
+  (`kubectl get servicemonitor -n data-access`; series present).
+- **Dashboard:** native rate / error / latency-percentile per-service panels populate in the
+  existing Grafana via the shipped ConfigMap.
+- **SLO:** native request records can feed the existing **99% < 500ms** burn-rate rules
+  (`stac_get_latency_500ms_*`), replacing the indirect gateway signal.
+- **Logs:** still queryable in the existing Loki (unchanged; Alloy already collects them).
+- **Cardinality check:** no full-URL / per-collection labels on any new series.
