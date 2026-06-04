@@ -57,7 +57,9 @@ So the gateway/DB/log/SLO machinery already exists — **the missing piece is na
 metrics**. That is what this delivery contributes.
 
 ### Design implications from the Operations BB demo
-The Operations BB team (Versioneer / ESA) demoed the STAC SLO workflow. Points that shape this design:
+The Operations BB team (Versioneer / ESA) demoed the STAC SLO workflow at the
+[EOEPCA+ demo (8 May 2026)](https://drive.google.com/drive/folders/1lvPqXoW1-fMYNZVvfJw3LPjwb38nt2BS?usp=drive_link).
+Points that shape this design:
 
 - **Operation-level latency is the signal that's missing.** From outside, the BB can see a STAC
   request is slow but **cannot tell search vs item-listing vs collection-listing** — APISIX only
