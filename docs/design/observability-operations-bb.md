@@ -32,7 +32,12 @@ reusable and low-maintenance for every eoAPI deployment.
 From the Operations BB docs, the request path is
 `client → APISIX route → eoapi-stac-auth-proxy → eoapi-stac → pgSTAC`, and the monitoring stack
 is **Prometheus + Grafana + Alertmanager + Loki + Grafana Alloy + Keep** (alert triage). **There
-is no tracing backend (no Tempo).** What already exists:
+is no tracing backend (no Tempo).**
+
+> Deployed-service ↔ upstream-package names: **`eoapi-stac`** = `stac-fastapi-pgstac`,
+> **`eoapi-stac-auth-proxy`** = `stac-auth-proxy` (both FastAPI/Starlette apps we maintain).
+
+What already exists:
 
 | Signal | Source today | Notes |
 |---|---|---|
@@ -40,7 +45,7 @@ is no tracing backend (no Tempo).** What already exists:
 | **DB metrics** | postgres-exporter | e.g. `avg(ccp_pg_stat_statements_total_mean_exec_time_ms{dbname="eoapi",role="eoapi"})` |
 | **Logs** | **Alloy → Loki** | auto-collects pod stdout for the `data-access` workloads |
 | **Synthetic checks** | external black-box probe | validates the public STAC endpoint |
-| **SLO + alerts** | PrometheusRules + Alertmanager + Keep | STAC SLO **99% of requests < 500ms**; multi-window burn-rate records (e.g. `stac_get_latency_500ms_burn_rate_1h`, critical at `> 14.4`); GET/POST request records are the alert basis, with gateway/DB as diagnosis |
+| **SLO + alerts** | PrometheusRules + Alertmanager + Keep | STAC SLO **99% of requests < 500ms**; multi-window burn-rate records exist for **both GET and POST** (`stac_get_latency_500ms_burn_rate_1h` / `stac_post_latency_500ms_burn_rate_1h`, critical at `> 14.4`). **POST `/search` is the latency-critical path**; gateway/DB records serve as diagnosis |
 
 > **Note on ingress:** EOEPCA fronts eoAPI with **APISIX**, not nginx-ingress. The `eoapi-k8s`
 > chart's autoscaling/dashboard rely on `nginx_ingress_controller_*` metrics, which are **not
@@ -57,9 +62,9 @@ So the gateway/DB/log/SLO machinery already exists — **the missing piece is na
 metrics**. That is what this delivery contributes.
 
 ### Design implications from the Operations BB demo
-The Operations BB team (Versioneer / ESA) demoed the STAC SLO workflow at the
-[EOEPCA+ demo (8 May 2026)](https://drive.google.com/drive/folders/1lvPqXoW1-fMYNZVvfJw3LPjwb38nt2BS?usp=drive_link).
-Points that shape this design:
+The Operations BB team demoed the STAC SLO workflow at the
+[EOEPCA+ demo (8 May 2026)](https://drive.google.com/drive/folders/1lvPqXoW1-fMYNZVvfJw3LPjwb38nt2BS?usp=drive_link)
+(recording is access-restricted Google Drive). Points that shape this design:
 
 - **Operation-level latency is the signal that's missing.** From outside, the BB can see a STAC
   request is slow but **cannot tell search vs item-listing vs collection-listing** — APISIX only
@@ -85,10 +90,10 @@ consumer.
 
 | Capability | Provided by | Detail |
 |---|---|---|
-| **Native app metrics** | **eoAPI** | Opt-in Prometheus `/metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy`: request **counters + duration histograms** keyed by **route template (= STAC operation: search / item-listing / collection-listing), method, status class** (+ proxy **auth-decision** / cache outcomes). Bounded labels only — no URL. |
+| **Native app metrics** | **eoAPI** | Opt-in Prometheus `/metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy`, on the **existing app port (8080), cluster-internal only** (scraped by the ServiceMonitor; **not** routed through the public APISIX ingress). Request **counters + duration histograms** keyed by **route template (= STAC operation: search / item-listing / collection-listing), method, status class** (+ proxy **auth-decision** / cache outcomes). Bounded labels only — no URL. |
 | **`ServiceMonitor`** | **eoAPI** (`eoapi-k8s`) | Opt-in template with stable labels so any Prometheus-Operator platform discovers the endpoints. |
 | **Dashboard + delivery** | **eoAPI** (`eoapi-k8s`) | Extend the bundled dashboard (ConfigMap mechanism, label `eoapi_dashboard`) with native rate/error/latency panels. |
-| **Structured logs** | **eoAPI** | Logs to **stdout** for the platform's shipper; eoAPI does not push logs. |
+| **Logs** | **eoAPI** | Logs to **stdout**, collected **as-is** by the platform's shipper (Alloy→Loki); eoAPI does not push logs. Structured/JSON logging is a later increment, not part of this delivery. |
 | **Gateway metrics** | **Platform** | APISIX `apisix_http_*` (already scraped). |
 | **DB metrics** | **Platform** | postgres-exporter. |
 | **Metrics backend + alerting** | **Platform** | Prometheus-Operator, Grafana (dashboard sidecar), Alertmanager, **Keep**; owns **SLOs, burn-rate rules, retention, access, alert routing**. |
@@ -108,8 +113,8 @@ Because the capability lives in the apps + chart, bringing it to EOEPCA is **val
 2. **Enable** the chart's `ServiceMonitor` + extended dashboard ConfigMap; match the Grafana
    sidecar label/namespace (`eoapi_dashboard`).
 3. Leave the chart's bundled Prometheus **disabled** (the cluster stack scrapes via the new
-   ServiceMonitor). Over time, point the existing STAC burn-rate records at the **native
-   request metrics** instead of the indirect gateway signal.
+   ServiceMonitor). The Ops BB may then **choose** to rebase its STAC burn-rate records onto the
+   native request metrics — that is the BB's decision; eoAPI only exposes the signal.
 
 No image rebuilds beyond shipping the instrumented app version; ArgoCD syncs the values.
 
@@ -123,8 +128,13 @@ The STAC Scenario is the BB's worked example, so the first increment targets it 
 | 2 | Add opt-in, **route-templated `/metrics`** to `eoapi-stac` (request count + duration histogram; labels: route template = operation [search/items/collections], method, status class; **surface POST `/search` latency**) — reuse `prometheus-fastapi-instrumentator` or equivalent, off by default | `stac-fastapi-pgstac` (app) | 4h |
 | 3 | Add **proxy metrics** to `eoapi-stac-auth-proxy` (request/latency + **auth-decision** outcomes) — new middleware alongside the existing stack (e.g. next to `AddProcessTimeHeaderMiddleware`), off by default | `stac-auth-proxy` (app) | 4h |
 | 4 | Add an opt-in **`ServiceMonitor`** (stable labels) + extend the bundled dashboard with native rate/error/latency panels | `eoapi-k8s` (chart) | 3h |
-| 5 | Wire-up note + short **#202 note**; hand off for Operations BB sign-off (incl. how native records feed the existing 99%/500ms burn-rate rules) | docs | 1h |
+| 5 | Wire-up note + short **#202 note**; hand off for Operations BB sign-off (incl. how the native series can back the existing 99%/500ms SLO — the BB owns whether to rebase its rules) | docs | 1h |
 | | **Total** | | **15h** |
+
+**Dependency order (critical path):** app `/metrics` released (tasks 2–3, repos
+`stac-fastapi-pgstac` + `stac-auth-proxy`) → chart `ServiceMonitor` + dashboard (task 4,
+`eoapi-k8s`) → EOEPCA values enablement (`eoepca-plus`). The clarification (task 1) and the
+chart work (task 4) can proceed in parallel.
 
 **Schedule note (honest):** tasks 2–3 are upstream app changes, so the real constraint is **app
 release cadence**, not the engineering hours. If a release is slow, tasks 1, 4 and the
@@ -162,7 +172,8 @@ engineering hours (tests/docs included); upstream PRs also carry review/CI/relea
   (`kubectl get servicemonitor -n data-access`; series present).
 - **Dashboard:** native rate / error / latency-percentile per-service panels populate in the
   existing Grafana via the shipped ConfigMap.
-- **SLO:** native request records can feed the existing **99% < 500ms** burn-rate rules
-  (`stac_get_latency_500ms_*`), replacing the indirect gateway signal.
+- **SLO:** the native request series are suitable to back the existing **99% < 500ms** SLO
+  (`stac_get_latency_500ms_*` / `stac_post_latency_500ms_*`); whether the Ops BB rebases its
+  burn-rate rules onto them, instead of the indirect gateway signal, is the BB's decision.
 - **Logs:** still queryable in the existing Loki (unchanged; Alloy already collects them).
 - **Cardinality check:** no full-URL / per-collection labels on any new series.
