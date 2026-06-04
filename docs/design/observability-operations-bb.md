@@ -56,6 +56,26 @@ is no tracing backend (no Tempo).** What already exists:
 So the gateway/DB/log/SLO machinery already exists — **the missing piece is native application
 metrics**. That is what this delivery contributes.
 
+### Design implications from the Operations BB demo
+The Operations BB team (Versioneer / ESA) demoed the STAC SLO workflow. Points that shape this design:
+
+- **Operation-level latency is the signal that's missing.** From outside, the BB can see a STAC
+  request is slow but **cannot tell search vs item-listing vs collection-listing** — APISIX only
+  sees GET/POST, and putting the **URL in a label is a cardinality problem they tried and backed
+  off**. Native metrics keyed by **route template (= operation)** close this safely.
+- **POST `/search` is the latency-critical path** ("most of the stuff that takes longer is a
+  POST"); the SLO burn-rate alert is on STAC POST latency. Instrument and surface it prominently.
+- **Minimum bar = "what the framework gives for free."** ESA and the BB owner agreed the baseline
+  is enabling the out-of-the-box FastAPI route/method/latency-bucket metrics (a library + little
+  code) — exactly the opt-in `/metrics` proposed here.
+- **Alerting is SLO / user-impact-centric, not CPU/memory.** Per-workload CPU/mem already comes
+  for free and is *not* alerted on; eoAPI's contribution is the RED signals behind the SLO and the
+  dashboard the alert links to.
+- **Keep enrichment correlates gateway vs app vs DB latency** to localize the bottleneck (e.g.
+  "DB mean 11 ms → not the DB; app burn 2.2 → app fine"). Native **app-layer** latency makes the
+  "is it the app?" branch accurate instead of inferred from APISIX upstream latency. eoAPI's
+  metrics/rules should carry **stable labels** so Keep can pull and correlate them.
+
 ## The contract — what eoAPI provides vs. what the platform provides
 
 This is the acceptance artifact. Written for **eoAPI in general**; the Operations BB is the first
@@ -63,7 +83,7 @@ consumer.
 
 | Capability | Provided by | Detail |
 |---|---|---|
-| **Native app metrics** | **eoAPI** | Opt-in Prometheus `/metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy`: request **counters + duration histograms** keyed by **route template, method, status class** (+ proxy **auth-decision** / cache outcomes). Bounded labels only. |
+| **Native app metrics** | **eoAPI** | Opt-in Prometheus `/metrics` on `eoapi-stac` and `eoapi-stac-auth-proxy`: request **counters + duration histograms** keyed by **route template (= STAC operation: search / item-listing / collection-listing), method, status class** (+ proxy **auth-decision** / cache outcomes). Bounded labels only — no URL. |
 | **`ServiceMonitor`** | **eoAPI** (`eoapi-k8s`) | Opt-in template with stable labels so any Prometheus-Operator platform discovers the endpoints. |
 | **Dashboard + delivery** | **eoAPI** (`eoapi-k8s`) | Extend the bundled dashboard (ConfigMap mechanism, label `eoapi_dashboard`) with native rate/error/latency panels. |
 | **Structured logs** | **eoAPI** | Logs to **stdout** for the platform's shipper; eoAPI does not push logs. |
@@ -98,7 +118,7 @@ The STAC Scenario is the BB's worked example, so the first increment targets it 
 | # | Task | Where | Effort |
 |---|---|---|---|
 | 1 | Write the **contract** (this doc) and circulate for Operations BB review | docs | 3h |
-| 2 | Add opt-in, **route-templated `/metrics`** to `eoapi-stac` (request count + duration histogram; labels: route template, method, status class) — reuse `prometheus-fastapi-instrumentator` or equivalent, off by default | `stac-fastapi-pgstac` (app) | 4h |
+| 2 | Add opt-in, **route-templated `/metrics`** to `eoapi-stac` (request count + duration histogram; labels: route template = operation [search/items/collections], method, status class; **surface POST `/search` latency**) — reuse `prometheus-fastapi-instrumentator` or equivalent, off by default | `stac-fastapi-pgstac` (app) | 4h |
 | 3 | Add **proxy metrics** to `eoapi-stac-auth-proxy` (request/latency + **auth-decision** outcomes) — new middleware alongside the existing stack (e.g. next to `AddProcessTimeHeaderMiddleware`), off by default | `stac-auth-proxy` (app) | 4h |
 | 4 | Add an opt-in **`ServiceMonitor`** (stable labels) + extend the bundled dashboard with native rate/error/latency panels | `eoapi-k8s` (chart) | 3h |
 | 5 | Wire-up note + short **#202 note**; hand off for Operations BB sign-off (incl. how native records feed the existing 99%/500ms burn-rate rules) | docs | 1h |
@@ -116,8 +136,9 @@ the scrape — no code, ArgoCD-synced. (Counted separately from the 15h app/char
 - **Other services** — extend the same native-`/metrics` pattern to raster (titiler-pgstac),
   vector (tipg), multidim.
 - **Tracing** (OpenTelemetry/OTLP) — also blocked by **Tempo not being deployed** on EOEPCA.
-- **Per-collection analytics** (eoAPI#193) — high cardinality; needs a bounded design and a
-  budget agreed with the Operations BB.
+- **Per-collection analytics** (eoAPI#193) — a real root-cause need (the Ops BB demo's example:
+  "only the VHR data is slow"), but high cardinality and needs service-specific knowledge + a
+  bounded design and budget agreed with the Operations BB.
 
 ## Upstream improvements (do-it-well, beyond the first delivery)
 
