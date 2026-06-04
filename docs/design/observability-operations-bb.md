@@ -1,10 +1,9 @@
 # Monitoring & Logging integration with the Operations BB
 
 > **Status: Draft for discussion.** Focused first-delivery design for
-> [EOEPCA/data-access#202](https://github.com/EOEPCA/data-access/issues/202). A broader,
-> longer-term observability roadmap (full OpenTelemetry: traces, per-collection analytics) is
-> tracked separately in [observability.md](./observability.md); this document is intentionally
-> narrower and scoped to a single ~15h increment.
+> [EOEPCA/data-access#202](https://github.com/EOEPCA/data-access/issues/202), intentionally
+> scoped to a single ~15h increment. Broader observability work (full OpenTelemetry: traces,
+> per-collection analytics) is captured as future roadmap in the *Out of scope* section below.
 
 ## Goal & acceptance criterion
 
@@ -86,14 +85,14 @@ views, and there are no eoAPI-specific alert rules. That gap is what this delive
 No new container images, no application code changes, and no new backend services — that is what
 keeps this within 15h.
 
-## Out of scope (tracked in the roadmap, not this delivery)
+## Out of scope (future roadmap, not this delivery)
 - OpenTelemetry auto-instrumentation (DB spans, internal latency).
 - Distributed **traces** and trace↔log correlation — also blocked by **Tempo not being deployed**
   on EOEPCA today.
 - **Per-collection analytics** (the eoAPI#193 headline) — needs bounded custom code and a
   cardinality budget agreed with the Operations BB.
 
-See [observability.md](./observability.md) for the full roadmap and the rationale.
+These are sketched in *Upstream improvements* below as costed, optional follow-ups.
 
 ## Upstream improvements (do-it-well, if time allows)
 
